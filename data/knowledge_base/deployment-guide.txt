@@ -1,0 +1,136 @@
+Deploying Python Applications: A Practical Guide
+=================================================
+
+Overview
+--------
+Deploying a Python application to production involves several considerations
+beyond just running the code. This guide covers containerization, configuration
+management, monitoring, and operational best practices.
+
+Containerization with Docker
+----------------------------
+Docker packages your application and its dependencies into a portable container.
+
+A typical Dockerfile for a Python FastAPI application:
+
+    FROM python:3.11-slim
+    WORKDIR /app
+    COPY requirements.txt .
+    RUN pip install --no-cache-dir -r requirements.txt
+    COPY . .
+    EXPOSE 8000
+    CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+Best practices:
+- Use slim or alpine base images to reduce size
+- Copy requirements.txt first to leverage Docker layer caching
+- Don't run as root in production
+- Use multi-stage builds for compiled dependencies
+- Include a .dockerignore file to exclude unnecessary files
+
+Environment Variables
+---------------------
+Never hardcode secrets or configuration in your code. Use environment variables:
+
+- API keys (OPENAI_API_KEY, DATABASE_URL)
+- Feature flags (DEBUG, ENABLE_CACHE)
+- Service URLs (REDIS_URL, VECTOR_DB_HOST)
+- Application settings (LOG_LEVEL, PORT)
+
+Tools for managing environment variables:
+- .env files with python-dotenv (development)
+- Docker env files and secrets (containers)
+- AWS Secrets Manager / GCP Secret Manager (cloud)
+- HashiCorp Vault (enterprise)
+
+Health Checks
+-------------
+Every production service should expose health check endpoints:
+
+    GET /health — Returns 200 if the service is running
+    GET /ready — Returns 200 if the service can accept traffic
+
+Health checks are used by:
+- Load balancers (route traffic only to healthy instances)
+- Container orchestrators (restart unhealthy containers)
+- Monitoring systems (alert when services are down)
+
+Logging in Production
+---------------------
+Production logging should be:
+1. Structured (JSON format for machine parsing)
+2. Leveled (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+3. Contextual (include request ID, user ID, operation)
+4. Centralized (ship to Elasticsearch, Datadog, CloudWatch)
+
+Example structured log entry:
+    {
+        "timestamp": "2024-01-15T10:30:00Z",
+        "level": "INFO",
+        "service": "knowledge-assistant",
+        "message": "Query processed successfully",
+        "duration_ms": 1250,
+        "model": "gpt-4o-mini",
+        "tokens_used": 450
+    }
+
+Monitoring and Observability
+----------------------------
+The three pillars of observability:
+
+1. Logs: What happened (structured log events)
+2. Metrics: How much/how fast (latency, throughput, error rate)
+3. Traces: How requests flow through the system
+
+Key metrics to track for LLM applications:
+- Request latency (p50, p95, p99)
+- LLM API call duration
+- Token usage per request
+- Error rate by type
+- Vector store query latency
+- Cache hit rate
+
+Tools:
+- Prometheus + Grafana for metrics
+- Jaeger or Zipkin for distributed tracing
+- ELK stack or Loki for log aggregation
+- LangSmith for LLM-specific observability
+
+Scaling Strategies
+------------------
+1. Horizontal Scaling: Run multiple instances behind a load balancer
+2. Caching: Cache embeddings, frequent queries, and LLM responses
+3. Async Processing: Use background tasks for non-blocking operations
+4. Database Optimization: Use connection pooling, indexing
+5. CDN: Cache static assets at the edge
+
+Security Checklist
+------------------
+- [ ] API keys stored as environment variables, never in code
+- [ ] Input validation on all endpoints
+- [ ] Rate limiting to prevent abuse
+- [ ] CORS configured for allowed origins only
+- [ ] HTTPS in production
+- [ ] Dependency vulnerability scanning
+- [ ] No sensitive data in logs
+- [ ] Authentication/authorization on protected endpoints
+- [ ] Regular dependency updates
+
+Graceful Shutdown
+-----------------
+Production services should handle shutdown signals gracefully:
+1. Stop accepting new requests
+2. Complete in-flight requests
+3. Close database connections
+4. Flush logs and metrics
+5. Exit cleanly
+
+FastAPI's lifespan handler supports this pattern naturally.
+
+Disaster Recovery
+-----------------
+- Regular backups of the vector store
+- Document the re-ingestion process (how long, what resources needed)
+- Keep source documents separate from the vector store
+- Version control your knowledge base documents
+- Test recovery procedures periodically

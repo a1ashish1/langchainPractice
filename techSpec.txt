@@ -1,0 +1,921 @@
+================================================================================
+                    TECHNICAL SPECIFICATION
+          LangChain Knowledge Assistant -- RAG-Powered Q&A System
+================================================================================
+
+Project       : LangChain Knowledge Assistant
+Type          : Educational RAG (Retrieval-Augmented Generation) Application
+Runtime       : Python 3.11+
+Framework     : FastAPI
+LLM Provider  : OpenAI (gpt-4o-mini default, configurable)
+Vector Store  : ChromaDB (local, persistent)
+Orchestration : LangChain (LCEL chains)
+Testing       : pytest
+
+This document describes the functional and non-functional requirements, design
+decisions, component responsibilities, and operational considerations for the
+LangChain Knowledge Assistant project.
+
+
+================================================================================
+1. FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1.1  Document Ingestion
+--------------------------------------------------------------------------------
+  - Accept documents in Markdown (.md), plain text (.txt), and PDF (.pdf)
+    formats from a configurable data directory (default: ./data/).
+  - Load documents using LangChain community document loaders:
+      TextLoader        for .txt files
+      UnstructuredMarkdownLoader for .md files
+      PyPDFLoader       for .pdf files
+  - Split loaded documents into chunks using RecursiveCharacterTextSplitter
+    with configurable chunk_size (default 1000 tokens) and chunk_overlap
+    (default 200 tokens).
+  - Generate vector embeddings for each chunk via OpenAI Embeddings API
+    (model: text-embedding-ada-002 or configurable).
+  - Store embeddings and chunk metadata in a persistent ChromaDB collection.
+  - Track ingestion statistics: documents loaded, chunks created, collection
+    name, and duration.
+
+1.2  Query Endpoint
+--------------------------------------------------------------------------------
+  - POST /api/query
+  - Accepts a JSON body with:
+      question   : str          (required, the user's natural-language question)
+      session_id : str | None   (optional, ties the query to a conversation)
+  - Performs similarity search against ChromaDB to retrieve top-k relevant
+    chunks (k is configurable, default 4).
+  - Constructs a RAG prompt with retrieved context, chat history (if
+    session_id is provided), and the question.
+  - Invokes ChatOpenAI to generate an answer grounded in the retrieved context.
+  - Returns a JSON response containing:
+      answer           : str
+      source_documents : list of {source, page/section metadata}
+      num_sources      : int
+      session_id       : str (echoed back or newly generated)
+
+1.3  Ingestion Endpoint
+--------------------------------------------------------------------------------
+  - POST /api/ingest
+  - Triggers a full rebuild of the vector store from the configured data
+    directory.
+  - Returns an IngestionResponse with status, documents_loaded,
+    chunks_created, collection_name, and duration_seconds.
+
+1.4  Health Check
+--------------------------------------------------------------------------------
+  - GET /health
+  - Returns a HealthResponse with:
+      status             : "healthy"
+      app_name           : str (from settings)
+      version            : str (from settings)
+      vector_store_ready : bool (true if ChromaDB collection exists and is
+                           non-empty)
+
+1.5  Memory Management
+--------------------------------------------------------------------------------
+  - POST /api/memory/clear
+  - Accepts a JSON body with:
+      session_id : str  (required)
+  - Clears conversation history for the given session, removing all stored
+    messages from the in-memory buffer.
+  - Returns a ClearMemoryResponse with status and the cleared session_id.
+
+1.6  CLI Interfaces
+--------------------------------------------------------------------------------
+  - scripts/ingest.py
+      Stand-alone script that loads, chunks, embeds, and stores documents
+      into ChromaDB. Useful for initial setup or scheduled re-ingestion
+      without starting the API server.
+  - scripts/query_cli.py
+      Interactive REPL that reads questions from stdin, sends them through
+      the query service, and prints answers with source citations. Supports
+      an optional --session-id flag for conversation continuity.
+
+1.7  Config-Driven Behavior
+--------------------------------------------------------------------------------
+  All runtime parameters are read from environment variables (typically via
+  a .env file). Key parameters include:
+    OPENAI_API_KEY          (required)
+    OPENAI_MODEL            (default: gpt-3.5-turbo)
+    EMBEDDING_MODEL         (default: text-embedding-ada-002)
+    CHROMA_PERSIST_DIR      (default: ./chroma_data)
+    CHROMA_COLLECTION_NAME  (default: knowledge_base)
+    DATA_DIR                (default: ./data)
+    CHUNK_SIZE              (default: 1000)
+    CHUNK_OVERLAP           (default: 200)
+    RETRIEVER_K             (default: 4)
+    LOG_LEVEL               (default: INFO)
+    APP_NAME                (default: LangChain Knowledge Assistant)
+    APP_VERSION             (default: 0.1.0)
+
+
+================================================================================
+2. NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+2.1  Performance
+--------------------------------------------------------------------------------
+  - Query latency under 5 seconds end-to-end (including OpenAI round-trip)
+    for typical questions against a knowledge base of fewer than 500 chunks.
+  - Support at least 10 concurrent users on a single local process (FastAPI
+    async + thread pool for sync LangChain calls).
+  - Ingestion of 100 documents should complete in under 2 minutes.
+
+2.2  Reliability
+--------------------------------------------------------------------------------
+  - Graceful error handling at every layer; no unhandled exceptions reaching
+    the client as raw stack traces.
+  - All error responses use a structured JSON format (ErrorResponse) with a
+    human-readable message and optional detail field.
+  - Application exits cleanly on fatal configuration errors at startup rather
+    than running in a broken state.
+
+2.3  Maintainability
+--------------------------------------------------------------------------------
+  - Modular package structure with clear boundaries between API, services,
+    chains, and ingestion layers.
+  - Fully typed Python (type hints on all public functions and class
+    attributes).
+  - Single-responsibility modules; no module exceeds ~300 lines.
+  - Dependency injection via FastAPI Depends() for testability.
+
+2.4  Testability
+--------------------------------------------------------------------------------
+  - Unit tests use mocks for all external services (OpenAI API, ChromaDB).
+  - No real API calls are made during the test suite.
+  - Each layer (config, loaders, splitters, prompts, services, API) is
+    testable in isolation.
+  - FastAPI TestClient with dependency overrides for end-to-end API tests
+    that never leave the process.
+
+2.5  Security
+--------------------------------------------------------------------------------
+  - API keys are stored exclusively in environment variables or .env files
+    that are git-ignored.
+  - No secrets appear in logs, error messages, or Docker images.
+  - All endpoint inputs are validated via Pydantic models before processing.
+  - User-supplied strings are never interpolated directly into prompt
+    templates; they are passed as named variables.
+
+2.6  Observability
+--------------------------------------------------------------------------------
+  - Structured logging with configurable log level (DEBUG, INFO, WARNING,
+    ERROR).
+  - JSON log format available for production use.
+  - Key events logged: application startup/shutdown, ingestion statistics,
+    query processing steps, errors with context.
+  - Timing decorator available for measuring and logging function duration.
+
+
+================================================================================
+3. ASSUMPTIONS
+================================================================================
+
+  - The application targets single-user or small-team usage, not enterprise
+    scale with thousands of concurrent users.
+  - OpenAI is the sole LLM provider. The model name is configurable
+    (gpt-3.5-turbo, gpt-4, etc.), but the code assumes the OpenAI API
+    interface.
+  - The knowledge base is small to moderate: hundreds of documents, tens of
+    thousands of chunks. It is not designed for millions of vectors.
+  - All ingested documents are trusted. There is no adversarial content
+    filtering, prompt-injection detection, or content moderation layer.
+  - Local development on a developer laptop is the primary deployment
+    target. Docker is provided for convenience, not for production
+    orchestration.
+  - ChromaDB's local persistent mode is sufficient for the expected data
+    volume. There is no immediate need for a managed vector database.
+  - The OpenAI API key is available and has sufficient quota for embedding
+    generation and chat completions.
+  - Python 3.11 or later is installed on the host system.
+
+
+================================================================================
+4. TRADEOFFS
+================================================================================
+
+  ChromaDB over Pinecone / Weaviate / Qdrant
+  -------------------------------------------
+    Chosen because it runs locally with zero infrastructure, persists to
+    disk, and has a simple Python API. The tradeoff is limited scalability:
+    ChromaDB is not designed for billion-vector workloads or distributed
+    deployments. For production at scale, swap in a managed vector DB.
+
+  OpenAI over local models (LLaMA, Mistral)
+  ------------------------------------------
+    OpenAI models provide consistently high answer quality with minimal
+    setup. The tradeoff is cost (per-token billing) and the requirement for
+    an API key. Local models would eliminate cost but require GPU resources
+    and produce lower-quality answers for complex questions.
+
+  In-memory conversation memory over Redis / database
+  ----------------------------------------------------
+    ConversationBufferMemory stored in a Python dict is the simplest option.
+    The tradeoff is that all conversation state is lost when the process
+    restarts. For durable multi-session memory, integrate Redis or a
+    database-backed memory class.
+
+  Full re-ingestion over incremental updates
+  -------------------------------------------
+    The ingestion endpoint rebuilds the entire vector store from scratch.
+    This is simpler to implement and reason about, but slower for large
+    knowledge bases where only a few documents changed. Incremental
+    ingestion would require tracking document hashes and diffing.
+
+  Synchronous chain execution over async streaming
+  -------------------------------------------------
+    All LangChain chain invocations are synchronous (chain.invoke()). This
+    is simpler to debug and test. The tradeoff is reduced throughput under
+    concurrent load and no streaming of partial answers to the client.
+
+
+================================================================================
+5. DESIGN DECISIONS
+================================================================================
+
+  Application factory pattern for FastAPI
+  ----------------------------------------
+    The FastAPI app is created via a create_app() factory function rather
+    than a module-level global. This allows tests to create isolated app
+    instances with different configurations and dependency overrides.
+
+  Lazy initialization of LLM and vector store
+  ---------------------------------------------
+    The ChatOpenAI instance and ChromaDB vector store are not created at
+    import time or during app startup. They are initialized on the first
+    request that needs them. This keeps startup fast and avoids errors if
+    the vector store has not been built yet.
+
+  Service layer between API and chains
+  --------------------------------------
+    API route handlers delegate to service classes (QueryService,
+    IngestionService) rather than calling LangChain directly. This
+    separation allows the service logic to be reused by CLI scripts and
+    tested without HTTP overhead.
+
+  Singleton settings via get_settings()
+  --------------------------------------
+    A single Settings instance is created via a cached get_settings()
+    function. This avoids re-reading the .env file on every request and
+    provides a single source of truth for all configuration values.
+
+  Custom exception hierarchy
+  ---------------------------
+    A base KnowledgeAssistantError class with specific subtypes
+    (ConfigurationError, VectorStoreNotFoundError, LLMProviderError, etc.)
+    maps cleanly to HTTP status codes. Exception handlers in the API layer
+    translate these into structured ErrorResponse JSON.
+
+  LCEL for chain construction
+  ----------------------------
+    Chains are built using LangChain Expression Language (LCEL) pipe syntax
+    (prompt | llm | parser) rather than the legacy LLMChain class. LCEL is
+    the modern pattern, supports streaming, and composes naturally.
+
+
+================================================================================
+6. COMPONENT RESPONSIBILITIES
+================================================================================
+
+  app/core/config.py
+  -------------------
+    Defines a Pydantic BaseSettings subclass that reads all configuration
+    from environment variables. Validates types and provides defaults.
+    Exposes a cached get_settings() function.
+
+  app/core/logging.py
+  --------------------
+    Configures the Python logging subsystem with a consistent format,
+    appropriate log level, and optional JSON output. Provides a
+    get_logger(name) helper.
+
+  app/core/errors.py
+  -------------------
+    Defines the exception hierarchy:
+      KnowledgeAssistantError (base)
+        ConfigurationError
+        VectorStoreNotFoundError
+        EmptyKnowledgeBaseError
+        LLMProviderError
+        QueryError
+    Each exception carries a user-friendly message and optional detail.
+
+  app/ingestion/loader.py
+  ------------------------
+    Scans the data directory for supported file types (.md, .txt, .pdf).
+    Uses the appropriate LangChain document loader for each file type.
+    Returns a flat list of LangChain Document objects with source metadata.
+
+  app/ingestion/splitter.py
+  --------------------------
+    Wraps RecursiveCharacterTextSplitter with configurable chunk_size and
+    chunk_overlap. Accepts a list of Documents and returns a list of smaller
+    Document chunks, preserving source metadata.
+
+  app/ingestion/embedder.py
+  --------------------------
+    Creates an OpenAIEmbeddings instance and a ChromaDB client. Provides
+    methods to build a new vector store from document chunks and to load an
+    existing vector store from the persist directory.
+
+  app/chains/prompts.py
+  ----------------------
+    Defines ChatPromptTemplate instances:
+      RAG_PROMPT              - system instructions for grounded answering
+                                with citation, plus the user question
+      CONDENSE_QUESTION_PROMPT - rephrases a follow-up question into a
+                                standalone question given chat history
+      SIMPLE_QA_PROMPT        - basic question-answering without retrieval
+
+  app/chains/output_parsers.py
+  -----------------------------
+    Defines Pydantic models for structured output parsing (if needed) and
+    wraps StrOutputParser for plain-text extraction from AIMessage objects.
+
+  app/chains/rag_chain.py
+  -------------------------
+    Builds the LCEL RAG chain:
+      retriever -> format_context -> prompt -> llm -> output_parser
+    Accepts a retriever, llm, and optional memory. Returns a runnable chain.
+
+  app/services/ingestion_service.py
+  ----------------------------------
+    Orchestrates the full ingestion pipeline:
+      1. Load documents via loader
+      2. Split into chunks via splitter
+      3. Embed and store via embedder
+    Returns ingestion statistics (counts, timing).
+
+  app/services/query_service.py
+  ------------------------------
+    Orchestrates the query pipeline:
+      1. Lazy-init vector store, LLM, and RAG chain
+      2. Retrieve relevant chunks for the question
+      3. Build prompt with context and chat history
+      4. Invoke LLM and parse response
+      5. Extract source metadata
+    Returns the answer, sources, and session info.
+
+  app/api/routes.py
+  ------------------
+    Defines FastAPI router with endpoint handlers for /health, /api/query,
+    /api/ingest, and /api/memory/clear. Handles request parsing, calls
+    services, and returns Pydantic response models.
+
+  app/api/models.py
+  ------------------
+    Pydantic v2 models for API request and response bodies:
+      QueryRequest, QueryResponse, IngestionResponse, HealthResponse,
+      ClearMemoryRequest, ClearMemoryResponse, ErrorResponse,
+      SourceDocument.
+
+  app/api/dependencies.py
+  ------------------------
+    FastAPI Depends() callables that provide service instances to route
+    handlers. Enables easy overriding in tests.
+
+
+================================================================================
+7. API DESIGN
+================================================================================
+
+  GET /health
+  -----------
+    Response 200:
+      {
+        "status": "healthy",
+        "app_name": "LangChain Knowledge Assistant",
+        "version": "0.1.0",
+        "vector_store_ready": true
+      }
+
+  POST /api/query
+  ----------------
+    Request body:
+      {
+        "question": "What is retrieval-augmented generation?",
+        "session_id": "abc-123"            // optional
+      }
+    Response 200:
+      {
+        "answer": "Retrieval-augmented generation (RAG) is ...",
+        "source_documents": [
+          {"source": "data/rag_overview.md", "page": null},
+          {"source": "data/llm_basics.txt", "page": null}
+        ],
+        "num_sources": 2,
+        "session_id": "abc-123"
+      }
+
+  POST /api/ingest
+  -----------------
+    Request body: (none)
+    Response 200:
+      {
+        "status": "success",
+        "documents_loaded": 15,
+        "chunks_created": 142,
+        "collection_name": "knowledge_base",
+        "duration_seconds": 12.4
+      }
+
+  POST /api/memory/clear
+  -----------------------
+    Request body:
+      {
+        "session_id": "abc-123"
+      }
+    Response 200:
+      {
+        "status": "cleared",
+        "session_id": "abc-123"
+      }
+
+  Error Response Format (all error status codes)
+  -----------------------------------------------
+    {
+      "error": "Human-readable error message",
+      "detail": "Optional additional context or null"
+    }
+
+  HTTP Status Codes
+  ------------------
+    200  Success
+    400  Bad request (empty question, no documents found, query failure)
+    422  Validation error (Pydantic rejects the request body)
+    500  Internal server error (unexpected failures)
+    502  LLM provider error (OpenAI auth failure, rate limit, timeout)
+    503  Vector store not ready (ChromaDB collection missing or empty)
+
+
+================================================================================
+8. RETRIEVAL FLOW
+================================================================================
+
+  1. Client sends POST /api/query with a question and optional session_id.
+
+  2. The route handler validates the request via QueryRequest and calls
+     QueryService.query(question, session_id).
+
+  3. QueryService performs lazy initialization on first call:
+       a. Load the persisted ChromaDB vector store from disk.
+       b. Create a ChatOpenAI instance with the configured model and
+          temperature.
+       c. Build the LCEL RAG chain by composing the retriever, prompt
+          template, LLM, and output parser.
+
+  4. The retriever executes a similarity search against ChromaDB:
+       retriever.invoke(question)
+     This returns the top-k (default 4) Document chunks most semantically
+     similar to the question, along with their metadata.
+
+  5. Retrieved chunks are formatted into a context string. Each chunk is
+     labeled with its source file path so the LLM can cite it:
+       [Source: data/rag_overview.md]
+       <chunk text>
+
+       [Source: data/llm_basics.txt]
+       <chunk text>
+
+  6. The RAG prompt template is filled with:
+       context      : the formatted context string
+       sources      : comma-separated list of source paths
+       question     : the user's original question
+       chat_history : list of previous (human, ai) message pairs for this
+                      session (empty if no session_id or new session)
+
+  7. The populated prompt is sent to ChatOpenAI, which generates an answer
+     grounded in the provided context.
+
+  8. StrOutputParser extracts the plain text content from the AIMessage
+     returned by the LLM.
+
+  9. Source metadata is extracted from the retrieved Document objects:
+       [{"source": doc.metadata["source"], "page": doc.metadata.get("page")}]
+
+  10. The QueryService returns the answer, source_documents list,
+      num_sources count, and session_id to the route handler, which
+      serializes it into a QueryResponse.
+
+
+================================================================================
+9. PROMPT FLOW
+================================================================================
+
+  RAG_PROMPT
+  -----------
+    System message:
+      You are a helpful knowledge assistant. Answer the user's question
+      using ONLY the provided context. If the context does not contain
+      enough information to answer, say "I don't have enough information
+      to answer that question." Always cite the source documents you used.
+
+      Context:
+      {context}
+
+      Sources available:
+      {sources}
+
+    Human message (with history placeholder):
+      [MessagesPlaceholder for chat_history]
+      {question}
+
+  CONDENSE_QUESTION_PROMPT
+  -------------------------
+    System message:
+      Given the following conversation history and a follow-up question,
+      rephrase the follow-up question to be a standalone question that
+      captures the full intent.
+
+    Human message:
+      Chat History:
+      {chat_history}
+
+      Follow-up Question: {question}
+
+      Standalone Question:
+
+  Prompt Behavior Rules
+  ----------------------
+    - The system prompt enforces that the LLM must only use the retrieved
+      context to answer. It must not rely on its own training data.
+    - If the context is insufficient, the LLM must explicitly state that
+      it cannot answer rather than hallucinating.
+    - The LLM must cite source documents by file name when using
+      information from them.
+    - MessagesPlaceholder(variable_name="chat_history") is included in the
+      prompt to allow injecting prior conversation turns, enabling multi-
+      turn dialogue within a session.
+
+
+================================================================================
+10. ERROR HANDLING STRATEGY
+================================================================================
+
+  ConfigurationError
+  -------------------
+    Raised at application startup if required configuration is missing or
+    invalid (e.g., OPENAI_API_KEY not set, CHUNK_SIZE not a positive
+    integer). The application logs the error and exits immediately. This
+    error never reaches an HTTP client.
+
+  VectorStoreNotFoundError
+  -------------------------
+    Raised when a query is attempted but no ChromaDB collection exists on
+    disk (i.e., ingestion has never been run). Mapped to HTTP 503 with a
+    message instructing the user to run ingestion first.
+
+  EmptyKnowledgeBaseError
+  ------------------------
+    Raised during ingestion if the data directory contains no supported
+    files or if all loaders fail. Mapped to HTTP 400 with a message
+    indicating no documents were found.
+
+  LLMProviderError
+  -----------------
+    Wraps errors from the OpenAI API, including:
+      - Authentication failures (invalid API key)
+      - Rate limiting (429 responses)
+      - Timeout or network errors
+      - Model not found
+    Mapped to HTTP 502. The original error message is included in the
+    detail field for debugging, but the API key is never exposed.
+
+  QueryError
+  -----------
+    Wraps general failures during query processing that are not covered
+    by the above (e.g., unexpected retriever errors, prompt formatting
+    issues). Mapped to HTTP 400.
+
+  Unexpected Errors
+  ------------------
+    Any exception not in the custom hierarchy is caught by a global
+    exception handler. It logs the full traceback at ERROR level and
+    returns HTTP 500 with a generic "Internal server error" message. No
+    stack traces are sent to the client.
+
+  Error Response Contract
+  ------------------------
+    All error responses use the same JSON structure:
+      {"error": "<message>", "detail": "<optional context or null>"}
+    This allows clients to handle errors uniformly regardless of type.
+
+
+================================================================================
+11. TESTING STRATEGY
+================================================================================
+
+  Scope
+  ------
+    Unit tests only. No integration tests that call real OpenAI endpoints
+    or require a running ChromaDB server. All external dependencies are
+    mocked.
+
+  Mocking Approach
+  -----------------
+    - OpenAI API: mocked via unittest.mock.patch on ChatOpenAI and
+      OpenAIEmbeddings. Mock responses return predictable text.
+    - ChromaDB: mocked at the Chroma client level. Similarity search
+      returns pre-defined Document objects.
+    - File system: tests use temporary directories with sample .txt and
+      .md files created in fixtures.
+
+  Test Layers
+  ------------
+    tests/test_config.py
+      - Verify settings load from environment variables.
+      - Verify defaults are applied when optional vars are missing.
+      - Verify ConfigurationError on missing required vars.
+
+    tests/test_loader.py
+      - Verify correct loader is selected for each file extension.
+      - Verify documents are loaded with source metadata.
+      - Verify empty directory raises EmptyKnowledgeBaseError.
+
+    tests/test_splitter.py
+      - Verify documents are split into expected number of chunks.
+      - Verify chunk size and overlap are respected.
+      - Verify metadata is preserved on chunks.
+
+    tests/test_prompts.py
+      - Verify prompt templates render correctly with sample variables.
+      - Verify chat_history placeholder is present.
+
+    tests/test_services.py
+      - Verify IngestionService orchestrates load -> split -> embed.
+      - Verify QueryService returns answer and sources.
+      - Verify QueryService raises VectorStoreNotFoundError when
+        collection is missing.
+
+    tests/test_api.py
+      - Verify GET /health returns correct structure and status code.
+      - Verify POST /api/query returns answer with sources.
+      - Verify POST /api/query with empty question returns 422.
+      - Verify POST /api/ingest returns ingestion statistics.
+      - Verify POST /api/memory/clear returns confirmation.
+      - Verify error responses match ErrorResponse schema.
+
+  Fixtures (conftest.py)
+  -----------------------
+    - sample_documents: list of LangChain Document objects with known
+      content and metadata.
+    - sample_chunks: pre-split chunks for testing downstream components.
+    - mock_query_service: a QueryService with mocked LLM and retriever.
+    - mock_ingestion_service: an IngestionService with mocked loaders
+      and embedder.
+    - test_client: FastAPI TestClient with dependency overrides.
+
+  Execution
+  ----------
+    pytest is the test runner. Configuration in pyproject.toml:
+      - verbose output (-v)
+      - short tracebacks (--tb=short)
+      - coverage reporting via pytest-cov (--cov=app)
+    Invoked via: make test
+
+
+================================================================================
+12. DEPLOYMENT CONSIDERATIONS
+================================================================================
+
+  Local Development
+  ------------------
+    1. Clone the repository.
+    2. Create a virtual environment: python -m venv .venv
+    3. Install dependencies: pip install -r requirements.txt
+    4. Copy .env.example to .env and fill in OPENAI_API_KEY.
+    5. Place documents in the ./data/ directory.
+    6. Run ingestion: make ingest (or python scripts/ingest.py)
+    7. Start the server: make run (or uvicorn app.main:app --reload)
+
+  Docker
+  -------
+    A Dockerfile is provided for containerized execution:
+      - Base image: python:3.11-slim
+      - Dependencies installed via requirements.txt
+      - Data directory and chroma_data directory mounted as volumes
+      - .env file passed at runtime (not baked into the image)
+      - Exposed port: 8000
+    Build: docker build -t knowledge-assistant .
+    Run:   docker run --env-file .env -p 8000:8000 -v ./data:/app/data
+               knowledge-assistant
+
+  Production
+  -----------
+    For production deployments beyond local use:
+      - Run behind Gunicorn with Uvicorn workers for multi-process
+        concurrency: gunicorn app.main:app -k uvicorn.workers.UvicornWorker
+      - Replace local ChromaDB with a managed vector database (Pinecone,
+        Weaviate, or Qdrant) for durability and scalability.
+      - Replace in-memory conversation history with Redis-backed memory.
+      - Place behind a reverse proxy (nginx, Caddy) with TLS termination.
+      - Add health check probes for orchestrators (Kubernetes liveness
+        and readiness).
+
+  CI/CD
+  ------
+    - Run make check in the CI pipeline, which executes:
+        make lint   (ruff check, mypy)
+        make test   (pytest with coverage)
+    - Fail the build on lint errors or test failures.
+    - Optionally build and push the Docker image on successful merge to
+      main.
+
+  Secrets Management
+  -------------------
+    - Secrets are never committed to version control.
+    - .env is listed in .gitignore.
+    - In CI, secrets are injected via environment variables or a secrets
+      manager.
+    - The Docker image does not contain any secrets; they are provided at
+      runtime.
+
+
+================================================================================
+13. SECURITY CONSIDERATIONS
+================================================================================
+
+  API Key Protection
+  -------------------
+    The OpenAI API key is stored only in the .env file, which is git-
+    ignored. The key is read into the Settings object at startup and never
+    logged, serialized, or included in error responses.
+
+  Input Validation
+  -----------------
+    All API endpoints validate incoming data through Pydantic models.
+    Invalid requests are rejected with HTTP 422 before any processing
+    occurs. String fields have reasonable length limits.
+
+  Prompt Injection Mitigation
+  ----------------------------
+    User-supplied strings (questions, session IDs) are passed to prompt
+    templates as named variables, not concatenated into prompt strings.
+    The system prompt instructs the LLM to only use the provided context,
+    which reduces (but does not eliminate) prompt injection risk.
+
+  Rate Limiting
+  --------------
+    Not implemented in the current version. For production, add rate
+    limiting via a middleware (e.g., slowapi) or at the reverse proxy
+    level to prevent abuse and control OpenAI API costs.
+
+  CORS
+  -----
+    CORS is configured to allow all origins (*) for development
+    convenience. For production, restrict allowed origins to the specific
+    frontend domains that will consume the API.
+
+  Authentication and Authorization
+  ---------------------------------
+    Not implemented in the current version. The API is open. For
+    production, add API key authentication or OAuth2 via FastAPI's
+    security utilities.
+
+  Dependency Security
+  --------------------
+    Pin dependency versions in requirements.txt. Periodically audit
+    dependencies for known vulnerabilities using tools like pip-audit
+    or safety.
+
+
+================================================================================
+14. OBSERVABILITY CONSIDERATIONS
+================================================================================
+
+  Structured Logging
+  -------------------
+    The application uses Python's built-in logging module configured in
+    app/core/logging.py. Log records include timestamp, level, logger
+    name, and message. A JSON formatter is available for production
+    environments where logs are consumed by aggregation systems (ELK,
+    Datadog, CloudWatch).
+
+  Log Levels
+  -----------
+    DEBUG   : Detailed internal state (prompt content, chunk counts,
+              retriever scores). Used in development.
+    INFO    : Key operational events (startup, shutdown, ingestion
+              complete, query processed). Used in production.
+    WARNING : Recoverable issues (empty search results, slow query).
+    ERROR   : Failures (LLM errors, unhandled exceptions).
+
+  Key Logged Events
+  ------------------
+    - Application startup: settings summary (without secrets), registered
+      routes.
+    - Ingestion: number of files found, documents loaded, chunks created,
+      duration.
+    - Query processing: question received (truncated if long), number of
+      chunks retrieved, LLM response time, total query time.
+    - Errors: exception type, message, and relevant context (file path,
+      session ID).
+
+  Timing Decorator
+  -----------------
+    A @timed decorator (or context manager) is available in the core
+    module. It logs the wall-clock duration of any decorated function at
+    INFO level. Applied to ingestion and query service methods.
+
+  Future Enhancements
+  --------------------
+    - LangSmith integration for tracing individual LLM calls, retriever
+      invocations, and chain execution with input/output visibility.
+    - Prometheus metrics endpoint (/metrics) for request counts, latency
+      histograms, and error rates.
+    - OpenTelemetry spans for distributed tracing if the application is
+      deployed as part of a larger system.
+
+
+================================================================================
+15. SCALABILITY NOTES
+================================================================================
+
+  Current State (Single-Machine, Local)
+  ---------------------------------------
+    - Single Uvicorn process with async event loop.
+    - ChromaDB stores vectors on local disk in the chroma_data directory.
+    - Conversation memory is a Python dict in the process address space.
+    - Suitable for a single user or a small team (fewer than 10
+      concurrent users) with a knowledge base of a few hundred documents.
+
+  Scale-Up (Single Machine, Higher Throughput)
+  ---------------------------------------------
+    - Run multiple Uvicorn workers behind Gunicorn to utilize multiple
+      CPU cores.
+    - ChromaDB remains local but benefits from faster disk (SSD/NVMe).
+    - Memory is not shared across workers; pin sessions to workers via
+      sticky sessions or move memory to Redis.
+
+  Scale-Out (Multiple Machines)
+  ------------------------------
+    - Make the API server stateless by externalizing all state:
+        Vector store  -> managed Pinecone / Weaviate / Qdrant cluster
+        Conversation  -> Redis or database-backed memory
+        Configuration -> centralized config service or environment
+    - Deploy multiple API server instances behind a load balancer.
+    - Ingestion becomes a background job (Celery, AWS Lambda) that writes
+      to the shared vector store.
+
+  Knowledge Base Scaling
+  -----------------------
+    - Current design handles hundreds of documents and tens of thousands
+      of chunks without issue.
+    - For tens of thousands of documents, consider async ingestion with a
+      task queue to avoid blocking the API.
+    - For millions of documents, use a vector database with built-in
+      sharding and approximate nearest neighbor (ANN) indexing, and
+      implement incremental ingestion with change detection.
+
+
+================================================================================
+16. LIMITATIONS
+================================================================================
+
+  - Requires an OpenAI API key, which is not free. Every embedding and
+    chat completion call incurs cost. There is no fallback to a free or
+    local model.
+
+  - No streaming responses. The API waits for the full LLM response
+    before returning it to the client. LCEL supports streaming, but it
+    is not wired up in the current implementation.
+
+  - Conversation memory is stored in-process and is lost when the server
+    restarts. Long-running conversations or multi-server deployments
+    require external memory storage.
+
+  - No incremental document ingestion. Any change to the knowledge base
+    requires a full re-ingestion (delete and rebuild the entire ChromaDB
+    collection). There is no mechanism to detect which documents changed.
+
+  - No user authentication or multi-tenancy. All users share the same
+    knowledge base and there is no access control on endpoints.
+
+  - No re-ranking of retrieved results. The retriever returns the top-k
+    chunks by cosine similarity without a secondary re-ranking step
+    (e.g., Cohere Rerank, cross-encoder). This may surface less relevant
+    chunks in some cases.
+
+  - Single embedding model per vector store. Changing the embedding model
+    requires re-ingesting all documents, as embeddings from different
+    models are not compatible.
+
+  - PDF parsing depends on the unstructured library and its system-level
+    dependencies (poppler, tesseract for OCR). These may require
+    additional installation steps on some platforms and are not included
+    in the base Python dependencies.
+
+  - No support for other document formats (DOCX, HTML, CSV, etc.) out of
+    the box. Adding new formats requires implementing or integrating
+    additional LangChain document loaders.
+
+  - The condense-question step for multi-turn conversations adds an extra
+    LLM call per query when chat history is present, increasing latency
+    and cost.
+
+
+================================================================================
+                              END OF SPECIFICATION
+================================================================================

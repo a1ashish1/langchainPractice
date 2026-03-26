@@ -1,0 +1,298 @@
+PROJECT_STRUCTURE.txt
+=======================
+Educational LangChain RAG project — layout and purpose of each part of the repository.
+Below: full tree, then explanations grouped by directory.
+
+FULL TREE
+---------
+
+langchainPractice/
+├── app/                          # Application source code
+│   ├── __init__.py               # Package init, version info
+│   ├── main.py                   # FastAPI app factory + lifespan handler
+│   ├── api/                      # HTTP API layer
+│   │   ├── __init__.py
+│   │   ├── routes.py             # Route definitions (health, query, ingest, memory)
+│   │   ├── dependencies.py       # FastAPI dependency injection (service singletons)
+│   │   └── models.py             # Pydantic request/response models
+│   ├── core/                     # Core infrastructure
+│   │   ├── __init__.py
+│   │   ├── config.py             # Pydantic BaseSettings config from .env
+│   │   ├── logging.py            # Structured logging setup
+│   │   └── errors.py             # Custom exception hierarchy
+│   ├── chains/                   # LangChain chain definitions
+│   │   ├── __init__.py
+│   │   ├── rag_chain.py          # RAG chain built with LCEL
+│   │   ├── prompts.py            # ChatPromptTemplate definitions
+│   │   └── output_parsers.py     # Output parser models
+│   ├── services/                 # Business logic orchestration
+│   │   ├── __init__.py
+│   │   ├── query_service.py      # Query pipeline + conversation memory
+│   │   └── ingestion_service.py  # Ingestion pipeline orchestration
+│   ├── ingestion/                # Document processing pipeline
+│   │   ├── __init__.py
+│   │   ├── loader.py             # Document loaders (md, txt, pdf)
+│   │   ├── splitter.py           # Text splitting with RecursiveCharacterTextSplitter
+│   │   └── embedder.py           # Embeddings + ChromaDB vector store
+│   └── utils/                    # Shared utilities
+│       ├── __init__.py
+│       └── helpers.py            # Timing decorator, text helpers
+├── data/                         # Data directory
+│   ├── knowledge_base/           # Source documents for ingestion
+│   │   ├── langchain-overview.md
+│   │   ├── python-best-practices.md
+│   │   ├── fastapi-guide.txt
+│   │   ├── rag-patterns.md
+│   │   └── deployment-guide.txt
+│   └── vectorstore/              # ChromaDB storage (generated, gitignored)
+├── tests/                        # Unit test suite
+│   ├── __init__.py
+│   ├── conftest.py               # Shared fixtures and test config
+│   ├── test_config.py            # Config loading/validation tests
+│   ├── test_splitter.py          # Text splitting behavior tests
+│   ├── test_loader.py            # Document loading tests
+│   ├── test_prompts.py           # Prompt template tests
+│   ├── test_output_parsers.py    # Output parser model tests
+│   ├── test_query_service.py     # Query service + memory tests
+│   ├── test_ingestion_service.py # Ingestion service tests
+│   └── test_api.py               # API endpoint tests
+├── scripts/                      # CLI utilities
+│   ├── ingest.py                 # Run ingestion from command line
+│   └── query_cli.py              # Interactive query CLI
+├── docs/                         # Documentation
+│   ├── learning-guide.md         # Beginner walkthrough of LangChain concepts
+│   ├── api-examples.md           # curl examples and sample responses
+│   └── operational-notes.md      # Debugging, failures, production caveats
+├── README.md                     # Project overview and getting started
+├── techSpec.txt                  # Technical specification
+├── architecture.txt              # Architecture design document
+├── PROJECT_STRUCTURE.txt         # This file
+├── .env.example                  # Environment variable template
+├── requirements.txt              # Python dependencies
+├── pyproject.toml                # Project metadata + tool config (pytest, ruff)
+├── Makefile                      # Task runner (install, ingest, run, test, lint)
+├── Dockerfile                    # Container build definition
+├── .dockerignore                 # Docker build exclusions
+└── .gitignore                    # Git exclusions
+
+
+EXPLANATIONS BY DIRECTORY
+=========================
+
+Root (langchainPractice/)
+-------------------------
+The repository root holds runnable configuration, dependency manifests, container and task-runner files, and top-level documentation so you can install, run, test, and deploy without digging into app code. Keeping these at the root follows common Python and DevOps conventions: one obvious place for "how do I run this?" and CI-friendly commands.
+
+README.md
+  Summarizes what the project does, prerequisites (Python, API keys), and how to start the API, run ingestion, and run tests. It is the first stop for newcomers and ties the educational goals to concrete commands.
+
+techSpec.txt
+  Records technical decisions, interfaces, and constraints in prose so implementation choices stay traceable. It complements code comments by answering "what did we agree to build?" for you or for reviewers.
+
+architecture.txt
+  Describes how HTTP, services, chains, and storage fit together at a system level. It helps you reason about data flow (ingest vs query) before reading individual modules.
+
+PROJECT_STRUCTURE.txt
+  This file: a map of folders and key files with short educational notes. Use it when onboarding or when you forget where a concern (e.g., prompts vs routes) lives.
+
+.env.example
+  Lists environment variables the app expects (models, paths, keys) without committing secrets. Copy to `.env` locally; `app/core/config.py` loads them via Pydantic settings.
+
+requirements.txt
+  Pins or ranges Python packages (FastAPI, LangChain, Chroma, OpenAI clients, test tools). It is the primary dependency list for virtualenv or Docker installs.
+
+pyproject.toml
+  Declares project metadata and configures tools such as pytest and Ruff in one place. That keeps formatting and test behavior consistent across machines and CI.
+
+Makefile
+  Wraps frequent tasks (`install`, `ingest`, `run`, `test`, `lint`) so you do not memorize long shell commands. It documents the "blessed" workflow for this repo.
+
+Dockerfile
+  Defines a reproducible image to run the API (and optionally tooling) in containers. Useful for deployment practice and for environments where you do not want a local Python toolchain.
+
+.dockerignore
+  Excludes large or sensitive paths from the Docker build context so images stay smaller and builds faster. It mirrors the idea of `.gitignore` but for `docker build`.
+
+.gitignore
+  Prevents committing virtualenvs, `.env`, generated vector stores, and cache files. Generated artifacts under `data/vectorstore/` should not live in version control.
+
+
+app/
+----
+The `app` package is all runtime Python for the RAG product: API, configuration, LangChain chains, ingestion, and services. Splitting it from `scripts/`, `tests/`, and `data/` keeps import paths clear (`from app.chains...`) and mirrors a layered architecture (HTTP → service → chain → vector store).
+
+__init__.py
+  Marks `app` as a package and may expose version or package-level constants. That allows stable imports and optional metadata for tooling.
+
+main.py
+  Constructs the FastAPI application, registers routers, configures CORS, and implements lifespan startup/shutdown (logging, config validation). It is the process entry point for `uvicorn app.main:app` and shows how a web framework wraps LangChain without mixing HTTP details into chain code.
+
+
+app/api/
+--------
+The API layer translates HTTP into service calls and back into JSON. It stays thin: validation, routing, and status codes live here; RAG logic stays in `services/` and `chains/`. This separation makes endpoints easy to test with `TestClient` and keeps LangChain code reusable from CLIs or scripts.
+
+__init__.py
+  Package marker for `app.api` so submodules import cleanly.
+
+routes.py
+  Declares path operations for health checks, querying, ingestion, and memory-related endpoints. Each handler delegates to injected services, demonstrating how REST maps to the read/write sides of RAG.
+
+dependencies.py
+  Provides FastAPI dependencies that construct or reuse service singletons (e.g., shared settings, query service). Centralizing construction avoids duplicating setup in every route and mirrors dependency injection in larger apps.
+
+models.py
+  Defines Pydantic models for request bodies and responses. They enforce shapes at the boundary (e.g., query text, source lists) and generate OpenAPI schema for `/docs`.
+
+
+app/core/
+---------
+Core holds cross-cutting concerns: settings, logging, and errors. Nothing here imports LangChain chains directly, so infrastructure stays testable and swappable. Other layers depend on core; core does not depend on HTTP or RAG specifics.
+
+__init__.py
+  Package marker for `app.core`.
+
+config.py
+  Loads settings from environment variables using Pydantic `BaseSettings` (or equivalent), including paths to the knowledge base and vector store and model names. One settings object avoids scattered `os.getenv` calls and documents required configuration in code.
+
+logging.py
+  Configures structured or leveled logging for the whole app. Consistent logging helps you debug retrieval, LLM calls, and ingestion in development and production.
+
+errors.py
+  Defines a small hierarchy of application exceptions (e.g., missing vector store, provider failures). Mapping these to HTTP responses in one place keeps route handlers simple and error messages consistent.
+
+
+app/chains/
+-----------
+This package is where LangChain composition lives: prompts, parsers, and the RAG pipeline built with LCEL. Keeping chains separate from FastAPI means you can invoke the same pipeline from the API, tests, or `scripts/query_cli.py`.
+
+__init__.py
+  Package marker for `app.chains`.
+
+rag_chain.py
+  Builds the end-to-end RAG runnable: retriever, context formatting, chat model, and output parsing wired with the `|` operator and helpers like `RunnableParallel` and `RunnablePassthrough`. It demonstrates LCEL, retrieval-augmented generation, and tracing-friendly runnables.
+
+prompts.py
+  Holds `ChatPromptTemplate` (and related) definitions that separate prompt text from Python logic. This demonstrates prompt templates, variables such as context and question, and the practice of versioning prompts as data-like code.
+
+output_parsers.py
+  Defines how model output is parsed or validated into structured Python types (or strings). This ties to LangChain output parsers and Pydantic-style structured outputs where used, helping guard against brittle free-form JSON.
+
+
+app/services/
+-------------
+Services orchestrate chains, vector stores, and memory for use cases the API exposes. They are the "application layer" between HTTP and LangChain primitives: retries, lazy initialization, and session memory live here.
+
+__init__.py
+  Package marker for `app.services`.
+
+query_service.py
+  Loads or connects to the vector store, builds the retriever and RAG chain, and runs queries with optional conversation history using LangChain message types (`HumanMessage`, `AIMessage`). It demonstrates the query-time path of RAG, retriever configuration, and a simplified conversation memory pattern.
+
+ingestion_service.py
+  Coordinates loading documents, splitting, embedding, and persisting to Chroma. It demonstrates the write path of RAG as an orchestrated pipeline callable from the API or CLI, keeping steps ordered and logged.
+
+
+app/ingestion/
+--------------
+Ingestion modules implement the classic RAG preprocessing pipeline: files → `Document` objects → chunks → embeddings → vector store. Each step is its own module so you can unit test loaders, splitters, and embedders independently.
+
+__init__.py
+  Package marker for `app.ingestion`.
+
+loader.py
+  Uses LangChain document loaders (`DirectoryLoader`, `TextLoader`, `UnstructuredMarkdownLoader`, `PyPDFLoader`, etc.) to produce `Document` instances with metadata. This demonstrates document loaders and the `Document` abstraction as the bridge from raw files to the rest of the stack.
+
+splitter.py
+  Splits long documents with `RecursiveCharacterTextSplitter` (or similar) so chunks fit context windows and retrieve more precisely. This demonstrates text splitters, chunk size and overlap, and why splitting is separate from loading.
+
+embedder.py
+  Creates an embeddings model (e.g., OpenAI) and builds or updates a persisted `Chroma` vector store. This demonstrates embeddings, vector stores, similarity search prerequisites, and using the same embedding model for ingest and query.
+
+
+app/utils/
+----------
+Small shared helpers that are not domain-specific enough for `core` or `services`. Utilities avoid duplication across ingestion, services, and scripts.
+
+__init__.py
+  Package marker for `app.utils`.
+
+helpers.py
+  Holds cross-cutting helpers such as timing decorators and text utilities. These support observability and minor transformations without cluttering business logic.
+
+
+data/
+-----
+The `data` directory holds inputs the RAG system is allowed to read from disk and outputs that are regenerated. Separating it from code makes it obvious what is "content" versus "program," and lets you mount volumes in Docker for knowledge bases or vector stores.
+
+knowledge_base/
+  Contains markdown and text files used as the corpus for ingestion (LangChain overview, Python practices, FastAPI, RAG patterns, deployment). These files exercise multiple loaders and give the retriever realistic topics to match against queries.
+
+  langchain-overview.md, python-best-practices.md, rag-patterns.md
+    Markdown sources; typically loaded with a Markdown-aware loader so structure is preserved where possible.
+
+  fastapi-guide.txt, deployment-guide.txt
+    Plain-text sources; loaded as UTF-8 text, useful for comparing loader behavior to Markdown and PDF.
+
+vectorstore/
+  On-disk persistence for ChromaDB after ingestion. It is generated, often gitignored, and must be rebuilt if you change embedding models or chunking. This illustrates where vector databases live in a local-dev RAG setup.
+
+
+tests/
+------
+Automated tests validate configuration, ingestion pieces, chains, services, and HTTP behavior. The suite mirrors the package layout so when you change `loader.py` or `routes.py`, the corresponding `test_*.py` is the first place to extend.
+
+__init__.py
+  Marks `tests` as a package if needed for relative imports or tooling.
+
+conftest.py
+  Defines shared pytest fixtures (settings overrides, temporary directories, clients). Central fixtures keep tests fast to write and consistent.
+
+test_config.py
+  Asserts that settings load correctly and invalid environments fail predictably. Protects the foundation everything else assumes.
+
+test_splitter.py
+  Checks chunk boundaries, overlap, and edge cases for splitting. Reinforces how chunking affects retrieval quality.
+
+test_loader.py
+  Verifies that sample files become `Document` objects with expected metadata. Exercises LangChain loader integration without hitting the network.
+
+test_prompts.py
+  Ensures prompt templates render with required variables. Validates prompt engineering assumptions used by the RAG chain.
+
+test_output_parsers.py
+  Tests parser models or functions against representative LLM outputs. Reduces regressions when changing output format or model behavior.
+
+test_query_service.py
+  Covers the query service and memory behavior, often with mocks for the LLM or vector store. Demonstrates testing orchestration logic in isolation.
+
+test_ingestion_service.py
+  Validates the ingestion pipeline steps together (e.g., with temp dirs). Shows integration-style tests for the write path.
+
+test_api.py
+  Hits FastAPI routes with `TestClient`, checking status codes and response shapes. Demonstrates end-to-end HTTP contracts for health, query, ingest, and memory endpoints.
+
+
+scripts/
+--------
+Command-line entry points for operations you might also trigger via the API or Makefile. Scripts are ideal for learning and debugging because you can print and breakpoint without HTTP.
+
+ingest.py
+  Runs ingestion from the shell (load → split → embed → persist). Useful when bootstrapping `data/vectorstore/` or reindexing after corpus changes.
+
+query_cli.py
+  Provides an interactive or one-shot CLI for questions against the indexed store. Demonstrates calling the same RAG stack as the API without running a server.
+
+
+docs/
+-----
+Long-form documentation for learners: conceptual walkthroughs, copy-paste API examples, and operational notes. It lives outside `app/` so technical writers and readers can improve guides without touching runtime code.
+
+learning-guide.md
+  Walks through LangChain ideas used in the repo (loaders, splitters, embeddings, retrievers, LCEL, memory) in reading order. Bridges official docs to this codebase.
+
+api-examples.md
+  Shows `curl` (or similar) requests and sample JSON responses for each endpoint. Helps verify the running server and understand contracts.
+
+operational-notes.md
+  Covers debugging tips, common failure modes (missing vector store, API keys, rate limits), and production caveats. Complements `architecture.txt` with day-two operations perspective.
